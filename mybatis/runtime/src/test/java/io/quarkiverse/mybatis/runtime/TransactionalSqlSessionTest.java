@@ -29,8 +29,13 @@ import jakarta.transaction.Synchronization;
 import jakarta.transaction.Transaction;
 import jakarta.transaction.TransactionManager;
 
+import org.apache.ibatis.datasource.unpooled.UnpooledDataSource;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
+import org.apache.ibatis.session.SqlSessionFactoryBuilder;
+import org.apache.ibatis.transaction.managed.ManagedTransactionFactory;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -119,6 +124,20 @@ class TransactionalSqlSessionTest {
         } finally {
             transactionManager.setTransactionTimeout(0);
         }
+    }
+
+    @Test
+    void disabledCacheStillSupportsManagedSessionsWithoutQuarkus() throws Exception {
+        Configuration configuration = new Configuration(
+                new Environment("managed", new ManagedTransactionFactory(), new UnpooledDataSource()));
+        configuration.setCacheEnabled(false);
+        session = new TransactionalSqlSession(new SqlSessionFactoryBuilder().build(configuration), transactionManager);
+        session.clearCache();
+        transactionManager.begin();
+        session.clearCache();
+        assertEquals(1, sessionMap().size());
+        transactionManager.commit();
+        assertTrue(sessionMap().isEmpty());
     }
 
     @Test
