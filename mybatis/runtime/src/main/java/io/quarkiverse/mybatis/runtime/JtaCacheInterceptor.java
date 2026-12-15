@@ -85,7 +85,8 @@ final class JtaCacheInterceptor implements Interceptor {
 
     @Override
     public Object plugin(Object target) {
-        if (!(target instanceof CachingExecutor)) {
+        // Subclasses coordinate their own caches with JTA. Unwrapping them would discard their overrides.
+        if (target == null || target.getClass() != CachingExecutor.class) {
             return target;
         }
         // CachingExecutor has no public accessor for the original executor. Its constructor sets the

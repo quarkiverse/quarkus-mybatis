@@ -10,6 +10,8 @@ import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import jakarta.inject.Inject;
@@ -31,7 +33,9 @@ import org.apache.ibatis.annotations.Update;
 import org.apache.ibatis.cache.Cache;
 import org.apache.ibatis.cache.impl.PerpetualCache;
 import org.apache.ibatis.exceptions.PersistenceException;
+import org.apache.ibatis.executor.CachingExecutor;
 import org.apache.ibatis.executor.Executor;
+import org.apache.ibatis.executor.SimpleExecutor;
 import org.apache.ibatis.mapping.MappedStatement;
 import org.apache.ibatis.plugin.Interceptor;
 import org.apache.ibatis.plugin.Intercepts;
@@ -39,6 +43,8 @@ import org.apache.ibatis.plugin.Invocation;
 import org.apache.ibatis.plugin.Signature;
 import org.apache.ibatis.session.Configuration;
 import org.apache.ibatis.session.ExecutorType;
+import org.apache.ibatis.session.ResultHandler;
+import org.apache.ibatis.session.RowBounds;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 import org.apache.ibatis.session.SqlSessionFactoryBuilder;
@@ -487,13 +493,63 @@ public class TransactionalSqlSessionCacheTest {
         assertEquals(1, shared.getSize());
     }
 
+    @ParameterizedTest(name = "jta={0}")
+    @ValueSource(booleans = { true, false })
+    void customCachingExecutorKeepsItsCachePolicy(boolean jta) throws Exception {
+        List<String> calls = new ArrayList<>();
+        Configuration config = new Configuration(factory.getConfiguration().getEnvironment()) {
+            @Override
+            public Executor newExecutor(org.apache.ibatis.transaction.Transaction tx, ExecutorType type) {
+                // These statements bypass the shared cache without invalidating unrelated entries.
+                Executor direct = new SimpleExecutor(this, tx);
+                Executor custom = new CachingExecutor(direct) {
+                    @Override
+                    public int update(MappedStatement ms, Object parameter) throws SQLException {
+                        calls.add("update");
+                        return direct.update(ms, parameter);
+                    }
+
+                    @Override
+                    public <E> List<E> query(MappedStatement ms, Object parameter, RowBounds bounds, ResultHandler handler)
+                            throws SQLException {
+                        calls.add("query");
+                        return direct.query(ms, parameter, bounds, handler);
+                    }
+                };
+                return (Executor) interceptorChain.pluginAll(custom);
+            }
+        };
+        config.addMapper(Accounts.class);
+        SqlSessionFactory sessions = new SqlSessionFactoryBuilder().build(config);
+        Accounts mapper = new TransactionalSqlSession(sessions, transactions).getMapper(Accounts.class);
+        Cache shared = config.getCache(Accounts.class.getName());
+        shared.putObject("unrelated", "retained");
+
+        if (jta) {
+            transactions.begin();
+        }
+        assertEquals(1, mapper.update(200));
+        assertEquals(200, mapper.read().amount);
+        if (jta) {
+            transactions.commit();
+        }
+
+        assertEquals(List.of("update", "query"), calls);
+        assertEquals("retained", shared.getObject("unrelated"));
+        assertEquals(1, shared.getSize());
+    }
+
     @Intercepts(@Signature(type = Executor.class, method = "update", args = { MappedStatement.class, Object.class }))
     public static class UpdatePlugin implements Interceptor {
-        boolean called;
+        private final List<UpdatePlugin> calls;
+
+        UpdatePlugin(List<UpdatePlugin> calls) {
+            this.calls = calls;
+        }
 
         @Override
         public Object intercept(Invocation invocation) throws Throwable {
-            called = true;
+            calls.add(this);
             return invocation.proceed();
         }
     }
@@ -503,18 +559,21 @@ public class TransactionalSqlSessionCacheTest {
     void programmaticFactoryNeverPublishesRolledBackResults(boolean pluginFirst) throws Exception {
         Configuration config = new Configuration(factory.getConfiguration().getEnvironment());
         config.addMapper(Accounts.class);
-        UpdatePlugin plugin = new UpdatePlugin();
+        List<UpdatePlugin> calls = new ArrayList<>();
+        UpdatePlugin first = new UpdatePlugin(calls);
+        UpdatePlugin second = new UpdatePlugin(calls);
         if (pluginFirst) {
-            config.addInterceptor(plugin);
+            config.addInterceptor(first);
         }
         SqlSessionFactory sessions = new SqlSessionFactoryBuilder().build(config);
         Accounts mapper = new TransactionalSqlSession(sessions, transactions).getMapper(Accounts.class);
         if (!pluginFirst) {
-            config.addInterceptor(plugin);
+            config.addInterceptor(first);
         }
+        config.addInterceptor(second);
         transactions.begin();
         mapper.update(200);
-        assertTrue(plugin.called);
+        assertEquals(List.of(second, first), calls);
         assertEquals(200, mapper.read().amount);
         transactions.rollback();
         assertEquals(100, mapper.read().amount);

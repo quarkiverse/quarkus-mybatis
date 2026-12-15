@@ -299,10 +299,18 @@ SqlSessionFactory sqlSessionFactory;
 
 === Second-level cache and JTA transactions
 
-With the default `MANAGED` transaction factory and a JTA-enabled data source, MyBatis bypasses
-the second-level cache during a JTA transaction, including for read-only queries.
+With the default `MANAGED` transaction factory and a JTA-enabled data source, the extension
+bypasses the second-level cache for the standard MyBatis `CachingExecutor` during JTA
+transactions, including for read-only queries.
 The session's local cache still follows MyBatis rules. Injected mappers continue to flush batches
 after each call. Manual sessions opened from the same factory must stay within one transaction.
+
+The extension leaves custom `CachingExecutor` subclasses unchanged. These subclasses must
+coordinate their own second-level cache with JTA. A subclass that delegates to `super` without
+handling JTA can still expose uncommitted data or retain stale entries after commit or rollback
+(https://github.com/quarkiverse/quarkus-mybatis/issues/709[#709]).
+To customize execution while keeping the extension's cache coordination, use a MyBatis
+interceptor with the standard executor.
 
 For each cache that needs a flush, the extension schedules invalidation before executing the
 statement, unless the transaction is already marked for rollback. This also works for a first
