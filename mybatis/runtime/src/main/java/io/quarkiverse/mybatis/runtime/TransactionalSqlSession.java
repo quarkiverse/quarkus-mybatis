@@ -9,10 +9,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
+import jakarta.transaction.RollbackException;
 import jakarta.transaction.Status;
 import jakarta.transaction.Synchronization;
+import jakarta.transaction.SystemException;
 import jakarta.transaction.Transaction;
 import jakarta.transaction.TransactionManager;
+import jakarta.transaction.TransactionSynchronizationRegistry;
 
 import org.apache.ibatis.cursor.Cursor;
 import org.apache.ibatis.executor.BatchResult;
@@ -23,6 +26,8 @@ import org.apache.ibatis.session.RowBounds;
 import org.apache.ibatis.session.SqlSession;
 import org.apache.ibatis.session.SqlSessionFactory;
 
+import io.quarkus.arc.Arc;
+
 public class TransactionalSqlSession implements SqlSession {
     private final SqlSessionFactory sqlSessionFactory;
     private final TransactionManager transactionManager;
@@ -32,6 +37,9 @@ public class TransactionalSqlSession implements SqlSession {
     public TransactionalSqlSession(SqlSessionFactory sqlSessionFactory, TransactionManager transactionManager) {
         this.sqlSessionFactory = sqlSessionFactory;
         this.transactionManager = transactionManager;
+        if (transactionManager != null) {
+            JtaCacheInterceptor.register(sqlSessionFactory, transactionManager);
+        }
         this.sqlSessionProxy = (SqlSession) newProxyInstance(SqlSession.class.getClassLoader(),
                 new Class[] { SqlSession.class }, new TransactionalSqlSessionInterceptor());
     }
@@ -186,6 +194,29 @@ public class TransactionalSqlSession implements SqlSession {
         return this.sqlSessionProxy.getConnection();
     }
 
+    static boolean isActive(int status) {
+        return status == Status.STATUS_ACTIVE || status == Status.STATUS_MARKED_ROLLBACK;
+    }
+
+    static void registerSynchronization(Transaction tx, Synchronization sync) throws SystemException, RollbackException {
+        try {
+            tx.registerSynchronization(sync);
+        } catch (IllegalStateException e) {
+            // Once interposed beforeCompletion callbacks have started, Narayana only accepts
+            // interposed synchronizations. Use Quarkus' registry only for its own transaction.
+            var container = Arc.container();
+            if (container == null || tx.getStatus() != Status.STATUS_ACTIVE) {
+                throw e;
+            }
+            var manager = container.instance(TransactionManager.class).get();
+            var registry = container.instance(TransactionSynchronizationRegistry.class).get();
+            if (manager == null || registry == null || !tx.equals(manager.getTransaction())) {
+                throw e;
+            }
+            registry.registerInterposedSynchronization(sync);
+        }
+    }
+
     private class TransactionalSqlSessionInterceptor implements InvocationHandler {
         private final Map<Transaction, SqlSessionHolder> sqlSessionMap = new ConcurrentHashMap<>();
 
@@ -242,7 +273,7 @@ public class TransactionalSqlSession implements SqlSession {
                     (tx) -> {
                         SqlSession session = sqlSessionFactory.openSession();
                         try {
-                            tx.registerSynchronization(new Synchronization() {
+                            registerSynchronization(tx, new Synchronization() {
                                 @Override
                                 public void beforeCompletion() {
                                     closeSqlSession(tx);
@@ -276,17 +307,11 @@ public class TransactionalSqlSession implements SqlSession {
 
         private Transaction getActiveTransaction() {
             try {
-                if (transactionManager == null) {
-                    return null;
-                }
-                Transaction tx = transactionManager.getTransaction();
-                if (tx != null && (tx.getStatus() == Status.STATUS_ACTIVE || tx.getStatus() == Status.STATUS_MARKED_ROLLBACK)) {
-                    return tx;
-                }
+                Transaction tx = transactionManager == null ? null : transactionManager.getTransaction();
+                return tx != null && isActive(tx.getStatus()) ? tx : null;
             } catch (Exception e) {
                 return null;
             }
-            return null;
         }
     }
 
