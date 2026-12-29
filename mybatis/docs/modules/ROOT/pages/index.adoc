@@ -297,6 +297,58 @@ SqlSessionFactory sqlSessionFactory;
 
 == Transaction completion and session cleanup
 
+=== Second-level cache and JTA transactions
+
+With the default `MANAGED` transaction factory and a JTA-enabled data source, the extension
+bypasses the second-level cache for the standard MyBatis `CachingExecutor` during JTA
+transactions, including for read-only queries.
+The session's local cache still follows MyBatis rules. Injected mappers continue to flush batches
+after each call. Manual sessions opened from the same factory must stay within one transaction.
+
+The extension leaves custom `CachingExecutor` subclasses unchanged. These subclasses must
+coordinate their own second-level cache with JTA. A subclass that delegates to `super` without
+handling JTA can still expose uncommitted data or retain stale entries after commit or rollback
+(https://github.com/quarkiverse/quarkus-mybatis/issues/709[#709]).
+To customize execution while keeping the extension's cache coordination, use a MyBatis
+interceptor with the standard executor.
+
+For each cache that needs a flush, the extension schedules invalidation before executing the
+statement, unless the transaction is already marked for rollback. This also works for a first
+write in a Quarkus interposed `beforeCompletion` callback. The extension clears the cache after
+commit even if the application caught an exception after the database executed the write.
+Rollback preserves the cache for connections MyBatis obtained from the JTA-enabled data source.
+
+In `afterCompletion`, use a new session. MyBatis treats the completed transaction as inactive.
+While the transaction manager still associates a committed transaction with the current thread,
+MyBatis bypasses the second-level cache because the cache invalidation callback may still be
+pending. The data source can reject a connection associated with a rolled-back transaction.
+
+For a query that changes data, such as `UPDATE ... RETURNING`, use
+`<select affectData="true" useCache="false" flushCache="true">`.
+With annotations, use `affectData = true` on `@Select` and
+`@Options(useCache = false, flushCache = Options.FlushCachePolicy.TRUE)`.
+Use `@CacheNamespaceRef` or `<cache-ref>` when a separate writer mapper must invalidate a reader's cache.
+
+Caller-supplied connections (`openSession(connection)`) and auto-commit connections can commit
+independently. A batch can fail after the database has already committed some statements.
+For writes on these connections during JTA, the extension clears affected caches when the
+MyBatis session commits, rolls back, or closes, even if the operation fails. It also clears
+them at JTA completion if it could register a callback. This can cause extra cache clears
+even on rollback. If you manage JDBC commits yourself or write directly through JDBC, clear
+the affected caches after each JDBC commit.
+
+If the extension cannot clear a cache after commit, the database changes remain committed.
+The extension logs a warning and bypasses that cache for the affected MyBatis `Configuration`,
+including outside JTA. A later statement requesting a flush retries the clear. Caching resumes
+once the clear succeeds. This fallback is local to the application instance.
+
+Outside JTA, healthy caches retain their normal MyBatis behavior. A non-JTA session that
+read an old value can still publish it if it closes after another transaction clears the cache.
+Use one transaction manager per MyBatis `Configuration`. If you use multiple transaction managers,
+create a separate configuration and session factory for each.
+
+=== Session cleanup
+
 With managed transactions, session cleanup runs on both commit and rollback, including transaction timeouts.
 Completion removes the transaction's cached session entry. If an invocation is still using the session,
 closing is deferred until the last active invocation exits; otherwise the session closes immediately.

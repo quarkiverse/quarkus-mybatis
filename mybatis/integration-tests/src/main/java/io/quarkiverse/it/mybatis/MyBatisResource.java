@@ -18,6 +18,8 @@ import jakarta.ws.rs.core.MediaType;
 
 import org.apache.ibatis.cursor.Cursor;
 
+import io.quarkus.narayana.jta.QuarkusTransaction;
+
 @Path("/mybatis")
 public class MyBatisResource {
 
@@ -40,6 +42,17 @@ public class MyBatisResource {
     @Produces(MediaType.APPLICATION_JSON)
     public User getDynamicUser(@PathParam("id") Integer id) {
         return userMapper.selectOne(id);
+    }
+
+    @POST
+    @Path("/user/{id}/rollback")
+    @Produces(MediaType.APPLICATION_JSON)
+    @Transactional
+    public User rollback(@PathParam("id") int id) {
+        userMapper.createUser(id, "Uncommitted", UUID.randomUUID());
+        User user = userMapper.selectOne(id);
+        QuarkusTransaction.setRollbackOnly();
+        return user;
     }
 
     @Path("/user")
